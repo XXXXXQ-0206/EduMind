@@ -1,12 +1,13 @@
 """
 幻灯片生成 Agent
-流水线：逻辑大纲(DeepSeek) -> 配图(即梦，纯图无文字) -> 仅展示大纲+插图，不生成 pptx 避免文字乱码
+流水线：逻辑大纲(DeepSeek) -> 配图(即梦，纯图无文字) -> 展示大纲+插图，并可导出 pptx
 """
 import asyncio
 import json
 import logging
 import re
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agents.base import LLMAgent, AgentInput, AgentOutput
@@ -24,6 +25,16 @@ logger = logging.getLogger(__name__)
 
 IMAGE_CONCURRENCY = 2
 IMAGE_TIMEOUT_SEC = 18
+ALLOWED_PAGE_COUNTS = (5, 10)
+
+
+def normalize_page_count(value: Any) -> int:
+    """Keep slide generation on the two page counts supported by the UI."""
+    try:
+        page_count = int(value)
+    except (TypeError, ValueError):
+        return 10
+    return page_count if page_count in ALLOWED_PAGE_COUNTS else 10
 
 
 class SlidesInput(AgentInput):
@@ -38,11 +49,13 @@ class SlideItem:
     """单页幻灯片数据"""
     def __init__(
         self,
+        page_index: int,
         title: str,
         bullets: List[str],
         image_path: Optional[str] = None,
         image_object_key: Optional[str] = None,
     ):
+        self.page_index = page_index
         self.title = title
         self.bullets = bullets or []
         self.image_path = image_path
@@ -50,6 +63,7 @@ class SlideItem:
 
     def to_dict(self) -> dict:
         return {
+            "pageIndex": self.page_index,
             "title": self.title,
             "bullets": self.bullets,
             "imageUrl": self.image_path,  # 前端用 URL，后端存相对路径
@@ -58,7 +72,7 @@ class SlideItem:
 
 
 class SlidesOutput(AgentOutput):
-    """幻灯片生成输出（大纲 + 配图，无 pptx）"""
+    """幻灯片生成输出（大纲 + 配图）"""
     slide_id: Optional[str] = None
     title: Optional[str] = None
     page_count: int = 0
@@ -66,7 +80,7 @@ class SlidesOutput(AgentOutput):
 
 
 class SlidesAgent(LLMAgent):
-    """幻灯片生成 Agent：大纲 -> 配图（纯图无文字），仅展示大纲+插图"""
+    """幻灯片生成 Agent：大纲 -> 配图（纯图无文字），每页绑定标题、要点与插图。"""
 
     def __init__(self):
         system_prompt = """你是一位专业的教学课件设计专家。根据用户给出的主题和页数，生成适合课堂使用的 PPT 大纲。
@@ -85,7 +99,7 @@ class SlidesAgent(LLMAgent):
     ) -> SlidesOutput:
         try:
             topic = (input_data.topic or "").strip()
-            page_count = max(5, min(25, int(input_data.page_count or 10)))
+            page_count = normalize_page_count(input_data.page_count)
             materials_text = input_data.materials_text or ""
             slide_id = input_data.slide_id or f"slide-{uuid.uuid4().hex[:12]}"
 
@@ -100,13 +114,15 @@ class SlidesAgent(LLMAgent):
             # 2. 组装每页数据（标题 + 要点）
             slides_data: List[SlideItem] = []
             for i, item in enumerate(outline):
+                if not isinstance(item, dict):
+                    item = {}
                 title = item.get("title") or (f"第{i+1}页" if i > 0 else topic)
                 bullets = item.get("bullets")
                 if isinstance(bullets, list):
                     bullets = [str(b).strip() for b in bullets if str(b).strip()]
                 else:
                     bullets = []
-                slides_data.append(SlideItem(title=title, bullets=bullets))
+                slides_data.append(SlideItem(page_index=i + 1, title=title, bullets=bullets))
 
             # 3. 即梦生成配图（纯图、无文字，使用生动高质量提示词）
             save_dir = config.storage_dir / "slides" / slide_id
@@ -154,8 +170,34 @@ class SlidesAgent(LLMAgent):
                         if attempt < 2:
                             await asyncio.sleep(1.2 * (attempt + 1))
 
+                    if not img_path:
+                        # Remote image providers can time out or throttle individual requests.
+                        # Create a local illustration so every requested slide still has an
+                        # image asset instead of returning a partially populated deck.
+                        try:
+                            img_path = await asyncio.to_thread(
+                                self._create_fallback_illustration,
+                                save_dir,
+                                i + 1,
+                            )
+                            logger.warning(
+                                "using fallback illustration slide_id=%s page=%s",
+                                slide_id,
+                                i + 1,
+                            )
+                        except Exception as fallback_exc:
+                            logger.exception(
+                                "fallback illustration failed slide_id=%s page=%s error=%s",
+                                slide_id,
+                                i + 1,
+                                fallback_exc,
+                            )
+
                     if img_path:
-                        object_key = f"slides/{slide_id}/{img_path.name}"
+                        suffix = img_path.suffix.lower() if img_path.suffix else ".png"
+                        if suffix not in {".png", ".jpg", ".jpeg"}:
+                            suffix = ".png"
+                        object_key = f"slides/{slide_id}/page-{i + 1:02d}{suffix}"
                         slide.image_path = await object_store.put_file(object_key, img_path)
                         slide.image_object_key = object_key
                         async with lock:
@@ -181,7 +223,7 @@ class SlidesAgent(LLMAgent):
             except Exception as e:
                 logger.warning("即梦配图失败（大纲仍会展示）: %s", e)
 
-            # 仅返回大纲 + 配图，不生成 pptx，避免文字乱码
+            # 返回页级绑定数据：每页都有标题、正文要点，并尽量绑定一张配图。
             slides_for_api: List[dict] = [s.to_dict() for s in slides_data]
 
             return SlidesOutput(
@@ -215,7 +257,7 @@ class SlidesAgent(LLMAgent):
             try:
                 arr = json.loads(text)
                 if isinstance(arr, list) and len(arr) >= 2:
-                    return arr[:page_count]
+                    return self._fit_outline_length(arr, topic, page_count)
             except (json.JSONDecodeError, TypeError):
                 continue
         # 提取 [...] 后再试一次修复并解析
@@ -223,7 +265,7 @@ class SlidesAgent(LLMAgent):
         try:
             arr = json.loads(extracted)
             if isinstance(arr, list) and len(arr) >= 2:
-                return arr[:page_count]
+                return self._fit_outline_length(arr, topic, page_count)
         except (json.JSONDecodeError, TypeError):
             pass
         # 回退：生成默认大纲，保证能出结果
@@ -233,7 +275,18 @@ class SlidesAgent(LLMAgent):
                 "title": f"{topic} - 第{i}部分",
                 "bullets": [f"要点 {j+1}" for j in range(3)],
             })
-        return arr[:page_count]
+        return self._fit_outline_length(arr, topic, page_count)
+
+    def _fit_outline_length(self, arr: List[Dict[str, Any]], topic: str, page_count: int) -> List[Dict[str, Any]]:
+        """保证大纲页数与用户要求一致，避免文字与配图数量错位。"""
+        normalized = [item if isinstance(item, dict) else {} for item in arr[:page_count]]
+        while len(normalized) < page_count:
+            page_no = len(normalized) + 1
+            normalized.append({
+                "title": f"{topic} - 第{page_no}部分" if topic else f"第{page_no}页",
+                "bullets": [f"要点 {j + 1}" for j in range(3)],
+            })
+        return normalized
 
     async def _generate_outline(
         self, topic: str, page_count: int, materials_text: str
@@ -265,3 +318,48 @@ class SlidesAgent(LLMAgent):
         if key_points:
             return f"{ILLUSTRATION_PROMPT_PREFIX}{title}；核心知识点：{key_points}{ILLUSTRATION_PROMPT_SUFFIX}"
         return f"{ILLUSTRATION_PROMPT_PREFIX}{title}{ILLUSTRATION_PROMPT_SUFFIX}"
+
+    @staticmethod
+    def _create_fallback_illustration(save_dir: Path, page_index: int) -> Path:
+        """Create a text-free local illustration when the remote provider is unavailable."""
+        from PIL import Image, ImageDraw
+
+        width, height = 1280, 720
+        palettes = [
+            ((15, 118, 110), (94, 234, 212), (255, 255, 255, 42)),
+            ((30, 64, 175), (125, 211, 252), (255, 255, 255, 46)),
+            ((126, 34, 206), (216, 180, 254), (255, 255, 255, 44)),
+            ((180, 83, 9), (253, 186, 116), (255, 255, 255, 42)),
+            ((190, 24, 93), (249, 168, 212), (255, 255, 255, 44)),
+        ]
+        start, end, accent = palettes[(page_index - 1) % len(palettes)]
+        image = Image.new("RGB", (width, height), start)
+        draw = ImageDraw.Draw(image, "RGBA")
+        for y in range(height):
+            ratio = y / max(1, height - 1)
+            color = tuple(int(start[n] + (end[n] - start[n]) * ratio) for n in range(3))
+            draw.line((0, y, width, y), fill=color + (255,))
+
+        offset = page_index * 37
+        draw.ellipse((760 - offset, -120, 1260 - offset, 380), fill=accent)
+        draw.ellipse((-160 + offset, 360, 360 + offset, 880), fill=(255, 255, 255, 30))
+        draw.rounded_rectangle(
+            (150, 130, width - 150, height - 130),
+            radius=72,
+            fill=(5, 15, 35, 38),
+            outline=(255, 255, 255, 72),
+            width=3,
+        )
+        for index in range(5):
+            x = 260 + index * 155
+            bar_height = 90 + ((index + page_index) % 4) * 55
+            draw.rounded_rectangle(
+                (x, height - 190 - bar_height, x + 92, height - 190),
+                radius=28,
+                fill=(255, 255, 255, 72 + index * 18),
+            )
+
+        save_dir.mkdir(parents=True, exist_ok=True)
+        output_path = save_dir / f"page-{page_index:02d}-fallback.png"
+        image.save(output_path, format="PNG", optimize=True)
+        return output_path
