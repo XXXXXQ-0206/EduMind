@@ -1,10 +1,12 @@
 """
 幻灯片 API 路由
-生成大纲 + 配图（即梦纯图无文字），仅展示不生成 pptx
+生成大纲 + 配图（即梦纯图无文字），并导出固定模板 pptx
 """
+import asyncio
+import logging
 import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends
@@ -14,18 +16,21 @@ from pydantic import BaseModel
 from agents.slides_agent import SlidesAgent, SlidesInput
 from config import config
 from infrastructure.object_store import create_object_store
+from utils.api_errors import safe_error_response
 from utils.auth import require_auth
 from utils.auth_contracts import AuthUser
 from utils.feature_support import build_selected_files_context
+from utils.slides_pptx import build_simple_slides_pptx
 from utils.storage import json_storage, list_files_for_user, owner_payload, record_belongs_to_user
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class SlidesGenerateRequest(BaseModel):
     topic: str
-    pageCount: Optional[int] = 10
+    pageCount: Literal[5, 10] = 10
     includeMaterials: Optional[bool] = False
     materialIds: Optional[List[str]] = None
 
@@ -63,16 +68,44 @@ def _download_response(content: bytes, filename: str) -> Response:
     )
 
 
+def _download_route(slide_id: str) -> str:
+    return f"/slides/{quote(slide_id, safe='')}/download"
+
+
+async def _build_and_store_pptx(
+    slide_id: str,
+    title: str,
+    slides: List[dict],
+    object_store,
+) -> dict:
+    pptx_key = f"slides/{slide_id}/{slide_id}.pptx"
+    pptx_path = (config.storage_dir / "slides" / slide_id / f"{slide_id}.pptx").resolve()
+    await asyncio.to_thread(
+        build_simple_slides_pptx,
+        slides,
+        pptx_path,
+        deck_title=title,
+        object_store=object_store,
+    )
+    asset_url = await object_store.put_file(pptx_key, pptx_path)
+    return {
+        "pptxReady": True,
+        "pptxObjectKey": pptx_key,
+        "pptxAssetUrl": _absolute_asset_url(asset_url, object_key=pptx_key),
+        "downloadUrl": _download_route(slide_id),
+    }
+
+
 @router.post("/slides/generate")
 async def generate_slides(request: SlidesGenerateRequest, user: AuthUser = Depends(require_auth)):
-    """生成大纲与配图：返回 slideId、大纲与插图预览（不生成 pptx）。"""
+    """生成大纲与配图：返回 slideId、大纲、插图预览与 pptx 下载入口。"""
     topic = (request.topic or "").strip()
     if not topic:
         return JSONResponse(
             content={"ok": False, "error": "请输入主题"},
             status_code=400,
         )
-    page_count = max(5, min(25, request.pageCount or 10))
+    page_count = request.pageCount
     include_materials = bool(request.includeMaterials)
     material_ids = request.materialIds or []
 
@@ -100,16 +133,27 @@ async def generate_slides(request: SlidesGenerateRequest, user: AuthUser = Depen
 
     try:
         result = await agent.execute(input_data)
-    except Exception as e:
-        return JSONResponse(
-            content={"ok": False, "error": str(e)},
-            status_code=500,
-        )
+    except Exception as exc:
+        return safe_error_response(logger, exc, "slide generation failed")
 
     if not result.success:
         return JSONResponse(
             content={"ok": False, "error": result.error or "生成失败"},
             status_code=500,
+        )
+
+    slides_payload = result.slides or []
+    if len(slides_payload) != page_count or any(not slide.get("imageUrl") for slide in slides_payload):
+        logger.error(
+            "incomplete slide assets slide_id=%s expected=%s actual=%s images=%s",
+            slide_id,
+            page_count,
+            len(slides_payload),
+            sum(bool(slide.get("imageUrl")) for slide in slides_payload),
+        )
+        return JSONResponse(
+            content={"ok": False, "error": "幻灯片配图生成不完整，请重试"},
+            status_code=502,
         )
 
     # 元数据写入 storage，供历史列表与详情使用
@@ -118,17 +162,29 @@ async def generate_slides(request: SlidesGenerateRequest, user: AuthUser = Depen
         "title": result.title or topic,
         "pageCount": result.page_count,
         "at": __import__("time").time() * 1000,
+        "pptxReady": False,
+        "downloadUrl": _download_route(slide_id),
         **owner_payload(user.id, user.username),
     }
+    object_store = create_object_store()
+    try:
+        meta.update(await _build_and_store_pptx(slide_id, meta["title"], slides_payload, object_store))
+    except Exception as exc:
+        logger.warning("pptx generation failed slide_id=%s error=%s", slide_id, exc)
+        meta["pptxError"] = "pptx generation failed"
+
     await json_storage.set(f"slide:{slide_id}", meta)
-    await json_storage.set(f"slide:{slide_id}:slides", result.slides or [])
+    await json_storage.set(f"slide:{slide_id}:slides", slides_payload)
 
     return {
         "ok": True,
         "slideId": slide_id,
         "title": result.title,
         "pageCount": result.page_count,
-        "slides": _normalize_slide_assets(result.slides or []),
+        "slides": _normalize_slide_assets(slides_payload),
+        "pptxReady": meta.get("pptxReady", False),
+        "downloadUrl": meta.get("downloadUrl"),
+        "pptxAssetUrl": meta.get("pptxAssetUrl"),
     }
 
 
@@ -165,19 +221,45 @@ async def download_slide(slide_id: str, user: AuthUser = Depends(require_auth)):
     except Exception:
         pptx_path = (config.storage_dir / "slides" / slide_id / f"{slide_id}.pptx").resolve()
         if not pptx_path.is_file():
-            return JSONResponse(
-                content={"ok": False, "error": "file not found"},
-                status_code=404,
-            )
-        file_url = await object_store.put_file(object_key, pptx_path)
+            slides = await json_storage.get(f"slide:{slide_id}:slides") or []
+            if not slides:
+                return JSONResponse(
+                    content={"ok": False, "error": "file not found"},
+                    status_code=404,
+                )
+            try:
+                pptx_meta = await _build_and_store_pptx(
+                    slide_id,
+                    str(meta.get("title") or slide_id),
+                    slides,
+                    object_store,
+                )
+                object_key = str(pptx_meta["pptxObjectKey"])
 
-        def remember_pptx(current):
-            next_meta = dict(current if isinstance(current, dict) else meta)
-            next_meta["pptxObjectKey"] = object_key
-            next_meta["downloadUrl"] = file_url
-            return next_meta
+                def remember_generated_pptx(current):
+                    next_meta = dict(current if isinstance(current, dict) else meta)
+                    next_meta.update(pptx_meta)
+                    return next_meta
 
-        await json_storage.update(f"slide:{slide_id}", remember_pptx, default=meta)
+                await json_storage.update(f"slide:{slide_id}", remember_generated_pptx, default=meta)
+            except Exception as exc:
+                logger.warning("pptx lazy generation failed slide_id=%s error=%s", slide_id, exc)
+                return JSONResponse(
+                    content={"ok": False, "error": "pptx generation failed"},
+                    status_code=500,
+                )
+        else:
+            file_url = await object_store.put_file(object_key, pptx_path)
+
+            def remember_pptx(current):
+                next_meta = dict(current if isinstance(current, dict) else meta)
+                next_meta["pptxReady"] = True
+                next_meta["pptxObjectKey"] = object_key
+                next_meta["pptxAssetUrl"] = _absolute_asset_url(file_url, object_key=object_key)
+                next_meta["downloadUrl"] = _download_route(slide_id)
+                return next_meta
+
+            await json_storage.update(f"slide:{slide_id}", remember_pptx, default=meta)
         content = await object_store.get_bytes(object_key)
 
     if not content:
