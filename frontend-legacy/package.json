@@ -21,10 +21,6 @@
     "marked-katex-extension": "^5.0.1",
     "pinia": "^2.3.1",
     "rehype-highlight": "^7.0.2",
-    "rehype-katex": "^7.0.1",
-    "remark-breaks": "^4.0.0",
-    "remark-gfm": "^4.0.1",
-    "remark-math": "^6.0.0",
     "vue": "^3.5.47",
     "vue-router": "^4.5.1"
   },
